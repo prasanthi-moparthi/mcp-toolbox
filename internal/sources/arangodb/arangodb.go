@@ -49,6 +49,12 @@ func newConfig(ctx context.Context, name string, decoder *yaml.Decoder) (sources
 	return actual, nil
 }
 
+// Authentication methods supported by the source.
+const (
+	AuthMethodBasic = "basic"
+	AuthMethodJWT   = "jwt"
+)
+
 // Config is deliberately limited to a single plain HTTP ArangoDB endpoint.
 type Config struct {
 	Name     string `yaml:"name" validate:"required"`
@@ -58,9 +64,20 @@ type Config struct {
 	Database string `yaml:"database" validate:"required"`
 	User     string `yaml:"user" validate:"required"`
 	Password string `yaml:"password" validate:"required"`
+	// AuthMethod is "basic" (default) or "jwt". With "jwt" the credentials are
+	// exchanged for a token via POST /_open/auth, which is renewed on HTTP 401.
+	AuthMethod string `yaml:"authMethod" validate:"omitempty,oneof=basic jwt"`
 }
 
 func (c Config) SourceConfigType() string { return SourceType }
+
+// authMethod returns the configured authentication method, defaulting to basic.
+func (c Config) authMethod() string {
+	if c.AuthMethod == "" {
+		return AuthMethodBasic
+	}
+	return c.AuthMethod
+}
 
 // Endpoint returns the source's fixed, non-TLS HTTP endpoint.
 func (c Config) Endpoint() (string, error) {
@@ -95,6 +112,9 @@ func (c Config) validate() error {
 	if c.Password == "" {
 		return fmt.Errorf("ArangoDB password is required")
 	}
+	if m := c.authMethod(); m != AuthMethodBasic && m != AuthMethodJWT {
+		return fmt.Errorf("ArangoDB authMethod must be %q or %q, got %q", AuthMethodBasic, AuthMethodJWT, c.AuthMethod)
+	}
 	return nil
 }
 
@@ -112,12 +132,22 @@ func (c driverClient) GetDatabase(ctx context.Context, name string, options *adb
 	return c.Client.GetDatabase(ctx, name, options)
 }
 
-var newClient = func(endpoint, user, password string) (client, error) {
-	conn := connection.NewHttpConnection(connection.HttpConfiguration{
-		Endpoint:       connection.NewRoundRobinEndpoints([]string{endpoint}),
-		Authentication: connection.NewBasicAuth(user, password),
-	})
-	return driverClient{adb.NewClient(conn)}, nil
+var newClient = func(endpoint, user, password, authMethod string) (client, error) {
+	httpConfig := connection.HttpConfiguration{
+		Endpoint: connection.NewRoundRobinEndpoints([]string{endpoint}),
+	}
+	switch authMethod {
+	case AuthMethodBasic:
+		httpConfig.Authentication = connection.NewBasicAuth(user, password)
+		return driverClient{adb.NewClient(connection.NewHttpConnection(httpConfig))}, nil
+	case AuthMethodJWT:
+		// The wrapper logs in via /_open/auth on the first HTTP 401 and again
+		// whenever the token is rejected (for example after it expires).
+		conn := connection.NewJWTAuthWrapper(user, password)(connection.NewHttpConnection(httpConfig))
+		return driverClient{adb.NewClient(conn)}, nil
+	default:
+		return nil, fmt.Errorf("unsupported ArangoDB authMethod %q", authMethod)
+	}
 }
 
 // Initialize opens the configured database. GetDatabase performs a request,
@@ -129,7 +159,7 @@ func (c Config) Initialize(ctx context.Context, tracer trace.Tracer) (sources.So
 	endpoint, _ := c.Endpoint()
 	ctx, span := sources.InitConnectionSpan(ctx, tracer, SourceType, c.Name)
 	defer span.End()
-	cl, err := newClient(endpoint, c.User, c.Password)
+	cl, err := newClient(endpoint, c.User, c.Password, c.authMethod())
 	if err != nil {
 		return nil, fmt.Errorf("unable to create ArangoDB client: %w", err)
 	}
@@ -158,8 +188,16 @@ func (s *Source) ToConfig() sources.SourceConfig { return s.Config }
 // ArangoDBSource marks this source as compatible with ArangoDB-native tools.
 func (s *Source) ArangoDBSource() {}
 
-// RunAQL executes a dynamic AQL query and returns JSON-compatible rows.
-func (s *Source) RunAQL(ctx context.Context, query string, bindVars map[string]any) ([]any, error) {
+// QueryResult is the outcome of an AQL query: the rows it returned and the
+// execution statistics ArangoDB reported for it.
+type QueryResult struct {
+	Results []any
+	Stats   adb.CursorStats
+}
+
+// RunAQL executes a dynamic AQL query and returns JSON-compatible rows along
+// with the query's execution statistics.
+func (s *Source) RunAQL(ctx context.Context, query string, bindVars map[string]any) (*QueryResult, error) {
 	cursor, err := s.Database.Query(ctx, query, &adb.QueryOptions{BindVars: bindVars})
 	if err != nil {
 		return nil, fmt.Errorf("unable to execute AQL query: %w", err)
@@ -182,5 +220,7 @@ func (s *Source) RunAQL(ctx context.Context, query string, bindVars map[string]a
 		}
 		results = append(results, row)
 	}
-	return results, nil
+	// Read statistics after the last batch: for multi-batch cursors ArangoDB
+	// reports the final figures with the last batch.
+	return &QueryResult{Results: results, Stats: cursor.Statistics()}, nil
 }

@@ -28,10 +28,12 @@ import (
 	"testing"
 	"time"
 
+	arangosrc "github.com/googleapis/mcp-toolbox/internal/sources/arangodb"
 	"github.com/googleapis/mcp-toolbox/internal/testutils"
 	"github.com/googleapis/mcp-toolbox/tests"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
+	"go.opentelemetry.io/otel/trace/noop"
 )
 
 var (
@@ -354,6 +356,152 @@ func TestArangoDBToolEndpoints(t *testing.T) {
 				t.Fatalf("unable to find result in response body: %v", body)
 			}
 			tc.validateFunc(t, got)
+		})
+	}
+
+	// Mistakes in the query are agent errors: HTTP 200 with ArangoDB's message
+	// and error number, so the model can correct the query and retry.
+	agentErrorTcs := []struct {
+		name        string
+		requestBody string
+		wantErrNum  string
+		wantMessage string
+	}{
+		{
+			name:        "syntax error",
+			requestBody: `{"query": "FOR doc IN RETURN doc"}`,
+			wantErrNum:  "1501",
+			wantMessage: "syntax error",
+		},
+		{
+			name:        "unknown collection",
+			requestBody: `{"query": "FOR doc IN NoSuchCollection RETURN doc"}`,
+			wantErrNum:  "1203",
+			wantMessage: "NoSuchCollection",
+		},
+		{
+			name:        "missing bind variable",
+			requestBody: `{"query": "RETURN @missing"}`,
+			wantErrNum:  "1551",
+			wantMessage: "missing",
+		},
+		{
+			name:        "unused bind variable",
+			requestBody: `{"query": "RETURN 1", "bindVars": {"extra": 1}}`,
+			wantErrNum:  "1552",
+			wantMessage: "extra",
+		},
+	}
+	for _, tc := range agentErrorTcs {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, err := http.Post("http://127.0.0.1:5000/api/tool/my-execute-aql/invoke", "application/json", bytes.NewBufferString(tc.requestBody))
+			if err != nil {
+				t.Fatalf("error when sending a request: %s", err)
+			}
+			defer resp.Body.Close()
+			bodyBytes, _ := io.ReadAll(resp.Body)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("agent errors must return 200, got %d: %s", resp.StatusCode, bodyBytes)
+			}
+			// Agent errors are rendered as {"result": "{\"error\": \"...\"}"}.
+			var body struct {
+				Result string `json:"result"`
+			}
+			if err := json.Unmarshal(bodyBytes, &body); err != nil {
+				t.Fatalf("error parsing response body: %v", err)
+			}
+			var result struct {
+				Error string `json:"error"`
+			}
+			if err := json.Unmarshal([]byte(body.Result), &result); err != nil {
+				t.Fatalf("error parsing result %q: %v", body.Result, err)
+			}
+			msg := result.Error
+			if !strings.Contains(msg, tc.wantErrNum) || !strings.Contains(msg, tc.wantMessage) {
+				t.Fatalf("error = %q, want ArangoDB error %s mentioning %q", msg, tc.wantErrNum, tc.wantMessage)
+			}
+		})
+	}
+
+	t.Run("query statistics", func(t *testing.T) {
+		requestBody := fmt.Sprintf(`{"query": "FOR doc IN %s FILTER doc.status == 'active' RETURN doc.name"}`, integrationTestCollection)
+		resp, err := http.Post("http://127.0.0.1:5000/api/tool/my-execute-aql/invoke", "application/json", bytes.NewBufferString(requestBody))
+		if err != nil {
+			t.Fatalf("error when sending a request: %s", err)
+		}
+		defer resp.Body.Close()
+		var body map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+			t.Fatalf("error parsing response body: %v", err)
+		}
+		var result struct {
+			Count int `json:"count"`
+			Stats struct {
+				ScannedFull int `json:"scannedFull"`
+				Filtered    int `json:"filtered"`
+			} `json:"stats"`
+		}
+		if err := json.Unmarshal([]byte(body["result"].(string)), &result); err != nil {
+			t.Fatalf("unable to decode result %v: %v", body, err)
+		}
+		if result.Count != 1 || result.Stats.ScannedFull != 2 || result.Stats.Filtered != 1 {
+			t.Fatalf("unexpected count/stats: %+v", result)
+		}
+	})
+
+	tracer := noop.NewTracerProvider().Tracer("test")
+	port := sourceConfig["port"].(int)
+	baseCfg := arangosrc.Config{
+		Name:     "direct",
+		Type:     ArangoDBSourceType,
+		Host:     ArangoDBHost,
+		Port:     port,
+		Database: ArangoDBDatabase,
+		User:     ArangoDBUser,
+		Password: ArangoDBPass,
+	}
+
+	t.Run("jwt authentication", func(t *testing.T) {
+		cfg := baseCfg
+		cfg.AuthMethod = arangosrc.AuthMethodJWT
+		src, err := cfg.Initialize(ctx, tracer)
+		if err != nil {
+			t.Fatalf("Initialize() with jwt error = %v", err)
+		}
+		result, err := src.(*arangosrc.Source).RunAQL(ctx, "FOR doc IN @@c FILTER doc.status == @s RETURN doc.name", map[string]any{"@c": integrationTestCollection, "s": "active"})
+		if err != nil {
+			t.Fatalf("RunAQL() with jwt error = %v", err)
+		}
+		if encoded, _ := json.Marshal(result.Results); string(encoded) != `["Alice"]` {
+			t.Fatalf("results = %s, want [\"Alice\"]", encoded)
+		}
+	})
+
+	// Connection problems surface when the source is initialized, before any
+	// tool is served, and must never echo the password.
+	initFailureTcs := []struct {
+		name   string
+		mutate func(*arangosrc.Config)
+	}{
+		{"wrong password (basic)", func(c *arangosrc.Config) { c.Password = "wrong-password-value" }},
+		{"wrong password (jwt)", func(c *arangosrc.Config) {
+			c.Password = "wrong-password-value"
+			c.AuthMethod = arangosrc.AuthMethodJWT
+		}},
+		{"unknown database", func(c *arangosrc.Config) { c.Database = "no_such_database" }},
+		{"unknown user", func(c *arangosrc.Config) { c.User = "no_such_user" }},
+	}
+	for _, tc := range initFailureTcs {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := baseCfg
+			tc.mutate(&cfg)
+			_, err := cfg.Initialize(ctx, tracer)
+			if err == nil {
+				t.Fatal("Initialize() succeeded, want an error")
+			}
+			if strings.Contains(err.Error(), cfg.Password) {
+				t.Fatalf("Initialize() error exposes the password: %v", err)
+			}
 		})
 	}
 }

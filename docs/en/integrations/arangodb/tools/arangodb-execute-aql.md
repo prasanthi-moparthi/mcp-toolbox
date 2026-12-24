@@ -14,7 +14,8 @@ bind variables. Object and scalar rows are preserved in the `results` array.
 
 {{< notice warning >}}
 This tool permits arbitrary AQL, including writes and administrative operations
-allowed by the configured ArangoDB user. Use a least-privilege account.
+allowed by the configured ArangoDB user. Use a dedicated, least-privileged
+account (never `root`), with read-only access unless writes are required.
 {{< /notice >}}
 
 ## Compatible Sources
@@ -58,11 +59,25 @@ The tool returns a JSON-compatible object:
 ```json
 {
   "results": [{"name": "toolbox"}, 1, null],
-  "count": 3
+  "count": 3,
+  "stats": {
+    "scannedFull": 120,
+    "scannedIndex": 0,
+    "filtered": 117,
+    "executionTime": 0.0021,
+    "peakMemoryUsage": 32768
+  }
 }
 ```
 
 For no returned rows, `results` is `[]` and `count` is `0`.
+
+`stats` holds the execution statistics ArangoDB reports for the query, such as
+documents scanned without an index (`scannedFull`) or with one
+(`scannedIndex`), documents dropped by filters (`filtered`), writes
+(`writesExecuted`, `writesIgnored`), and run time in seconds (`executionTime`).
+Counters that are zero are omitted. A high `scannedFull` relative to `count`
+suggests the query would benefit from an index.
 
 ## Reference
 
@@ -71,3 +86,22 @@ For no returned rows, `results` is `[]` and `count` is `0`.
 | type | string | true | Must be `arangodb-execute-aql`. |
 | source | string | true | Name of an ArangoDB source. |
 | description | string | true | Tool description shown to MCP clients. |
+
+## Troubleshooting
+
+Errors caused by the query itself are returned to the agent with ArangoDB's
+error number and message, so it can correct the query and try again. Common
+ones:
+
+| **ArangoDB error** | **cause** |
+|---|---|
+| 1501 | AQL syntax error. |
+| 1203 | The collection or view in the query does not exist. |
+| 1551 | The query uses a bind variable missing from `bindVars`. |
+| 1552 | `bindVars` contains a variable the query does not use. |
+| 1210 | A write violated a unique constraint. |
+
+Authentication (HTTP 401), permission (HTTP 403) and ArangoDB server (HTTP 5xx)
+failures are returned as server errors instead, since changing the query does
+not fix them. Check the source's credentials and the user's permissions on the
+database.

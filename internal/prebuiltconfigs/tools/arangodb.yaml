@@ -20,6 +20,7 @@ port: ${ARANGODB_PORT:8529}
 database: ${ARANGODB_DATABASE}
 user: ${ARANGODB_USER}
 password: ${ARANGODB_PASSWORD}
+authMethod: ${ARANGODB_AUTH_METHOD:basic}
 ---
 kind: tool
 name: execute_aql

@@ -13,7 +13,9 @@ description: "Details of the ArangoDB prebuilt configuration."
     *   `ARANGODB_DATABASE`: Name of an existing ArangoDB database.
     *   `ARANGODB_USER`: ArangoDB username.
     *   `ARANGODB_PASSWORD`: ArangoDB password.
+    *   `ARANGODB_AUTH_METHOD`: `basic` or `jwt` (default: `basic`).
 *   **Permissions:**
     *   The configured user must be allowed to run the AQL executed through the tool.
+    *   Use a dedicated, least-privileged user (never `root`), with read-only access to the database unless the agent must modify data.
 *   **Tools:**
     *   `execute_aql`: Executes a dynamic AQL query with optional bind variables.

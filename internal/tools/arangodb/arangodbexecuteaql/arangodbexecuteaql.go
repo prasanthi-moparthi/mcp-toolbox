@@ -21,8 +21,10 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/arangodb/go-driver/v2/arangodb/shared"
 	"github.com/goccy/go-yaml"
 	"github.com/googleapis/mcp-toolbox/internal/sources"
+	"github.com/googleapis/mcp-toolbox/internal/sources/arangodb"
 	"github.com/googleapis/mcp-toolbox/internal/tools"
 	"github.com/googleapis/mcp-toolbox/internal/util"
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
@@ -46,7 +48,7 @@ func newConfig(ctx context.Context, name string, decoder *yaml.Decoder) (tools.T
 
 type compatibleSource interface {
 	ArangoDBSource()
-	RunAQL(context.Context, string, map[string]any) ([]any, error)
+	RunAQL(context.Context, string, map[string]any) (*arangodb.QueryResult, error)
 }
 
 type Config struct {
@@ -108,14 +110,38 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 			return nil, util.NewAgentError("parameter 'bindVars' must be an object", nil)
 		}
 	}
-	results, err := source.RunAQL(ctx, query, bindVars)
+	result, err := source.RunAQL(ctx, query, bindVars)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, util.NewClientServerError("AQL query context cancelled", http.StatusRequestTimeout, ctx.Err())
 		}
-		return nil, util.ProcessGeneralError(err)
+		return nil, classifyError(err)
 	}
-	return map[string]any{"results": results, "count": len(results)}, nil
+	return map[string]any{"results": result.Results, "count": len(result.Results), "stats": result.Stats}, nil
+}
+
+// classifyError maps ArangoDB errors to toolbox error categories. The Go
+// driver's error text carries only ArangoDB's message (no "status 401"), so
+// util.ProcessGeneralError cannot tell authentication failures from AQL
+// mistakes; the HTTP code on the ArangoError can.
+func classifyError(err error) util.ToolboxError {
+	ok, arangoErr := shared.IsArangoError(err)
+	if !ok {
+		return util.ProcessGeneralError(err)
+	}
+	switch {
+	case arangoErr.Code == http.StatusUnauthorized:
+		return util.NewClientServerError("ArangoDB rejected the configured credentials", http.StatusUnauthorized, err)
+	case arangoErr.Code == http.StatusForbidden:
+		return util.NewClientServerError("the ArangoDB user is not permitted to run this query", http.StatusForbidden, err)
+	case arangoErr.Code >= http.StatusInternalServerError:
+		return util.NewClientServerError("ArangoDB server error", http.StatusBadGateway, err)
+	default:
+		// Parse errors, unknown collections, missing bind parameters, unique
+		// constraint violations, etc.: the agent can fix these by changing the
+		// query, so return ArangoDB's message and error number to it.
+		return util.NewAgentError(fmt.Sprintf("AQL query failed (ArangoDB error %d)", arangoErr.ErrorNum), err)
+	}
 }
 
 func (t Tool) GetSourceName() string {
