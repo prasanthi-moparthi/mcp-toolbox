@@ -17,7 +17,9 @@ package arangodbexecuteaql
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strings"
 
@@ -127,6 +129,13 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 func classifyError(err error) util.ToolboxError {
 	ok, arangoErr := shared.IsArangoError(err)
 	if !ok {
+		// Connection refused, DNS failures, resets and client timeouts after
+		// initialization mean ArangoDB is unreachable, not that the query is
+		// wrong. The driver wraps them, so look through the chain.
+		var netErr net.Error
+		if errors.As(err, &netErr) {
+			return util.NewClientServerError("unable to reach ArangoDB", http.StatusBadGateway, err)
+		}
 		return util.ProcessGeneralError(err)
 	}
 	switch {
@@ -134,6 +143,10 @@ func classifyError(err error) util.ToolboxError {
 		return util.NewClientServerError("ArangoDB rejected the configured credentials", http.StatusUnauthorized, err)
 	case arangoErr.Code == http.StatusForbidden:
 		return util.NewClientServerError("the ArangoDB user is not permitted to run this query", http.StatusForbidden, err)
+	case arangoErr.Code == http.StatusTooManyRequests:
+		// Keep the retryable status rather than asking the agent to rewrite
+		// a query that was fine.
+		return util.NewClientServerError("ArangoDB is rate limiting requests", http.StatusTooManyRequests, err)
 	case arangoErr.Code >= http.StatusInternalServerError:
 		return util.NewClientServerError("ArangoDB server error", http.StatusBadGateway, err)
 	default:

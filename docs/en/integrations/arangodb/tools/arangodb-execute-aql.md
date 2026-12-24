@@ -101,7 +101,13 @@ ones:
 | 1552 | `bindVars` contains a variable the query does not use. |
 | 1210 | A write violated a unique constraint. |
 
-Authentication (HTTP 401), permission (HTTP 403) and ArangoDB server (HTTP 5xx)
-failures are returned as server errors instead, since changing the query does
-not fix them. Check the source's credentials and the user's permissions on the
-database.
+The following are returned as server errors instead, since changing the query
+does not fix them:
+
+| **failure** | **what to check** |
+|---|---|
+| Authentication (HTTP 401) | The source's `user`, `password` and `authMethod`. |
+| Permission (HTTP 403) | The user's access to the database and collections. |
+| Rate limiting (HTTP 429) | Retry later, or reduce the request rate. |
+| ArangoDB server error (HTTP 5xx) | The ArangoDB server logs. |
+| ArangoDB unreachable (connection refused, DNS failure, timeout) | That ArangoDB is running and reachable at the source's `host` and `port`. |

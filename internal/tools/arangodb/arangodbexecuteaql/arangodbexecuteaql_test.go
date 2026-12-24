@@ -19,12 +19,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	adb "github.com/arangodb/go-driver/v2/arangodb"
 	"github.com/arangodb/go-driver/v2/arangodb/shared"
+	"github.com/arangodb/go-driver/v2/connection"
 	"github.com/google/go-cmp/cmp"
 	"github.com/googleapis/mcp-toolbox/internal/sources"
 	"github.com/googleapis/mcp-toolbox/internal/sources/arangodb"
@@ -118,6 +124,9 @@ func TestInvokeValidationAndErrors(t *testing.T) {
 		{"unauthorized", &mockSource{err: arangoErr(401, 11, "not authorized to execute this request")}, valid, "SERVER_ERROR"},
 		{"forbidden", &mockSource{err: arangoErr(403, 11, "forbidden")}, valid, "SERVER_ERROR"},
 		{"server error", &mockSource{err: arangoErr(503, 503, "service unavailable")}, valid, "SERVER_ERROR"},
+		{"rate limited", &mockSource{err: arangoErr(429, 21003, "too many requests")}, valid, "SERVER_ERROR"},
+		{"connection refused", &mockSource{err: wrappedNetErr(&net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED})}, valid, "SERVER_ERROR"},
+		{"dns failure", &mockSource{err: wrappedNetErr(&net.DNSError{Err: "no such host", Name: "arangodb.invalid", IsNotFound: true})}, valid, "SERVER_ERROR"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := invoke(t, tool, tc.source, tc.values)
@@ -131,6 +140,59 @@ func TestInvokeValidationAndErrors(t *testing.T) {
 // arangoErr builds a driver error the way RunAQL returns it: wrapped.
 func arangoErr(code, errorNum int, msg string) error {
 	return fmt.Errorf("unable to execute AQL query: %w", shared.ArangoError{HasError: true, Code: code, ErrorNum: errorNum, ErrorMessage: msg})
+}
+
+// wrappedNetErr wraps a network error the way the driver and RunAQL do:
+// net/http returns *url.Error, which RunAQL wraps again with %w.
+func wrappedNetErr(err error) error {
+	return fmt.Errorf("unable to execute AQL query: %w", &url.Error{Op: "Post", URL: "http://arangodb:8529/_db/db/_api/cursor", Err: err})
+}
+
+func TestStatusCodes(t *testing.T) {
+	tool := newTool(t)
+	valid := parameters.ParamValues{{Name: "query", Value: "RETURN 1"}, {Name: "bindVars", Value: nil}}
+	for _, tc := range []struct {
+		name     string
+		err      error
+		wantCode int
+	}{
+		{"unauthorized", arangoErr(401, 11, "not authorized"), http.StatusUnauthorized},
+		{"forbidden", arangoErr(403, 11, "forbidden"), http.StatusForbidden},
+		{"rate limited", arangoErr(429, 21003, "too many requests"), http.StatusTooManyRequests},
+		{"arangodb server error", arangoErr(503, 503, "service unavailable"), http.StatusBadGateway},
+		{"connection refused", wrappedNetErr(&net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}), http.StatusBadGateway},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := invoke(t, tool, &mockSource{err: tc.err}, valid)
+			var serverErr *util.ClientServerError
+			if !errors.As(err, &serverErr) || serverErr.Code != tc.wantCode {
+				t.Fatalf("got %#v, want a server error with code %d", err, tc.wantCode)
+			}
+		})
+	}
+}
+
+// TestUnreachableDatabase runs the real driver against a server that has gone
+// away, so the test does not depend on assumptions about how it wraps errors.
+func TestUnreachableDatabase(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	endpoint := srv.URL
+	srv.Close() // nothing listens on this address any more
+	conn := connection.NewHttpConnection(connection.HttpConfiguration{
+		Endpoint: connection.NewRoundRobinEndpoints([]string{endpoint}),
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	db, err := adb.NewClient(conn).GetDatabase(ctx, "db", &adb.GetDatabaseOptions{SkipExistCheck: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := &arangodb.Source{Database: db}
+	_, toolErr := newTool(t).Invoke(ctx, source, parameters.ParamValues{{Name: "query", Value: "RETURN 1"}, {Name: "bindVars", Value: nil}}, tools.AccessToken(""))
+	var serverErr *util.ClientServerError
+	if !errors.As(toolErr, &serverErr) || serverErr.Code != http.StatusBadGateway {
+		t.Fatalf("unreachable database must be a 502 server error, got %#v", toolErr)
+	}
 }
 
 func TestErrorDetails(t *testing.T) {
